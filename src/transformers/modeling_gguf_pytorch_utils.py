@@ -352,6 +352,54 @@ class MiniMaxM2TensorProcessor(TensorProcessor):
             out.copy_(torch_weights)
 
 
+class Qwen35TensorProcessor(TensorProcessor):
+    """
+    Transform GGUF tensors to match HuggingFace Qwen3_5ForCausalLM expectations.
+
+    llama.cpp's ``convert_hf_to_gguf.py`` applies several transforms when
+    converting Qwen 3.5 checkpoints from HF to GGUF.  We reverse them here:
+
+      - **norm weights** (except ``ssm_norm``): GGUF stores ``w + 1``
+        (pre_rmsnorm_1p convention) — subtract 1
+      - **A_log** (``ssm_a``): GGUF stores ``-exp(A_log)`` — apply ``log(-x)``
+      - **conv1d**: GGUF squeezes ``[C, 1, K]`` to ``[C, K]`` — unsqueeze back
+
+    Name mapping fixups:
+
+      - **dt_bias**: HF model has ``linear_attn.dt_bias`` (bare parameter,
+        not a submodule), but the gguf package maps ``dt_proj`` to
+        ``blk.N.ssm_dt``.  We add the mapping via ``perform_fallback_tensor_mapping``.
+    """
+
+    _DT_BIAS_RE = re.compile(r"model\.layers\.(\d+)\.linear_attn\.dt_bias$")
+
+    def __init__(self, config=None):
+        super().__init__(config=config)
+
+    def perform_fallback_tensor_mapping(
+        self, gguf_to_hf_name_map: dict[str, str], suffix: str, qual_name: str, hf_name: str
+    ):
+        if m := re.match(self._DT_BIAS_RE, hf_name):
+            bid = m.group(1)
+            gguf_to_hf_name_map[f"blk.{bid}.ssm_dt.bias"] = qual_name + hf_name
+
+    def process(self, weights, name, **kwargs):
+        # conv1d: unsqueeze [C, K] -> [C, 1, K]
+        if "ssm_conv1d" in name and weights.ndim == 2:
+            weights = np.expand_dims(weights, axis=1)
+
+        # A_log: GGUF stores -exp(A_log) -> reverse to A_log
+        if ".ssm_a" in name:
+            weights = np.log(np.maximum(-weights.astype(np.float32), 1e-30))
+
+        # Norm weights: reverse pre_rmsnorm_1p (+1 convention)
+        # Exclude ssm_norm (linear_attn.norm) which is NOT pre_rmsnorm_1p
+        if name.endswith("_norm.weight") and "ssm_norm" not in name:
+            weights = weights.astype(np.float32) - 1.0
+
+        return GGUFTensor(weights, name, {})
+
+
 TENSOR_PROCESSORS = {
     "llama": LlamaTensorProcessor,
     "qwen2moe": Qwen2MoeTensorProcessor,
@@ -366,6 +414,7 @@ TENSOR_PROCESSORS = {
     "gemma3": Gemma2TensorProcessor,
     "lfm2": Lfm2TensorProcessor,
     "minimax-m2": MiniMaxM2TensorProcessor,
+    "qwen35": Qwen35TensorProcessor,
 }
 
 
@@ -412,6 +461,8 @@ def get_gguf_hf_weights_map(
         model_type = "qwen3moe"
     elif model_type == "gemma3_text":
         model_type = "gemma3"
+    elif model_type in ("qwen3_5_text", "qwen3_5"):
+        model_type = "qwen35"
     elif model_type == "umt5":
         model_type = "t5"
     elif model_type == "minimax_m2":
@@ -582,6 +633,26 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
     # Gemma3 GGUF checkpoint only contains weights of text backbone
     if parsed_parameters["config"]["model_type"] == "gemma3":
         parsed_parameters["config"]["model_type"] = "gemma3_text"
+
+    # Qwen3.5 GGUF: set model_type to text backbone, build layer_types, derive head counts
+    if parsed_parameters["config"].get("model_type") == "qwen35" or parsed_parameters["config"].get("full_attention_interval") is not None:
+        cfg = parsed_parameters["config"]
+        cfg["model_type"] = "qwen3_5_text"
+        cfg["architectures"] = ["Qwen3_5ForCausalLM"]
+
+        n_layers = cfg.get("num_hidden_layers", 24)
+        interval = cfg.get("full_attention_interval", 4)
+        cfg["layer_types"] = [
+            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+            for i in range(n_layers)
+        ]
+
+        ssm_inner = cfg.get("ssm_inner_size")
+        v_dim = cfg.get("linear_value_head_dim")
+        if ssm_inner and v_dim and v_dim > 0:
+            cfg["linear_num_value_heads"] = ssm_inner // v_dim
+        if "linear_key_head_dim" not in cfg:
+            cfg["linear_key_head_dim"] = cfg.get("linear_value_head_dim", 128)
 
     # MiniMax-M2: convert expert_gating_func integer to scoring_func string
     if parsed_parameters["config"].get("model_type") == "minimax_m2":

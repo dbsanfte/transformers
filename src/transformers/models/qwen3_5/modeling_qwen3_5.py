@@ -492,8 +492,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         if self.num_v_heads // self.num_k_heads > 1:
-            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            # GQA expansion: use modular (tiled) pattern, NOT contiguous repeat.
+            # repeat() tiles [h0,h1,...,hN] → [h0,h1,...,hN, h0,h1,...,hN] so that
+            # value head v maps to key head (v % num_k_heads), matching the
+            # recurrent state layout of the delta rule kernel.
+            repeat_factor = self.num_v_heads // self.num_k_heads
+            query = query.repeat(1, 1, repeat_factor, 1)
+            key = key.repeat(1, 1, repeat_factor, 1)
 
         if not use_precomputed_states:
             core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
